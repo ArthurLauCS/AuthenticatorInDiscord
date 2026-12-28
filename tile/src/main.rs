@@ -102,7 +102,7 @@ pub struct App {
     /// 当前菜单是哪一条验证码的（None = 设置菜单）
     pub menu_for: Option<u32>,
     pub vault: Vault,
-    /// vault.dat 解不开（换了电脑或 Windows 用户）：不再写盘，免得把原文件覆盖掉
+    /// 账号库读不到或解不开时禁止写盘，避免覆盖原文件
     pub locked: bool,
     /// 提示文字、是不是错误、显示到什么时候（GetTickCount64）
     note: Option<(String, bool, u64)>,
@@ -319,9 +319,9 @@ impl App {
     }
 
     /// 加密后先写临时文件再改名替换，写到一半断电也不会坏掉原文件
-    fn save_vault(&mut self) {
+    fn save_vault(&mut self) -> bool {
         if self.locked {
-            return;
+            return false;
         }
         let ok = sys::protect(self.vault.to_text().as_bytes(), true).is_some_and(|enc| {
             let tmp = self.data.join("vault.tmp");
@@ -330,6 +330,7 @@ impl App {
         if !ok {
             self.set_note(tr("保存失败，改动在重启后会丢失", "儲存失敗，變更在重新啟動後會遺失", "Could not save; changes will be lost on restart").into(), true);
         }
+        ok
     }
 
     pub fn note(&self) -> Option<(&str, bool)> {
@@ -498,6 +499,9 @@ impl App {
             unsafe {
                 SetTimer(Some(self.hwnd), T_COPIED, 1500, None);
             }
+        } else {
+            self.copied = None;
+            return self.set_note(tr("复制失败，请重试", "複製失敗，請重試", "Copy failed. Please try again.").into(), true);
         }
         self.invalidate();
     }
@@ -514,6 +518,9 @@ impl App {
     }
 
     fn import_dialog(&mut self) {
+        if self.locked {
+            return;
+        }
         let files = sys::open_images(self.hwnd, tr("选择验证器导出的二维码图片", "選擇驗證器匯出的 QR 碼圖片", "Choose exported QR code images"), tr("图片", "圖片", "Images"));
         if !files.is_empty() {
             self.start_scan(Src::Files(files));
@@ -521,6 +528,9 @@ impl App {
     }
 
     fn import_clip(&mut self) {
+        if self.locked {
+            return;
+        }
         match sys::read_clip(self.hwnd) {
             sys::Clip::Image(b) => self.start_scan(Src::Image(b)),
             sys::Clip::Files(f) => self.start_scan(Src::Files(f)),
@@ -553,8 +563,8 @@ impl App {
             };
             return self.set_note(msg.into(), true);
         };
-        if added > 0 {
-            self.save_vault();
+        if added > 0 && !self.save_vault() {
+            return;
         }
         let mut msg = tr("导入 {0} 个，{1} 个已存在", "匯入 {0} 個，{1} 個已存在", "Imported {0}, {1} already here").replace("{0}", &added.to_string()).replace("{1}", &dup.to_string());
         if unsupported > 0 {
@@ -1004,6 +1014,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+fn load_vault(file: std::io::Result<Vec<u8>>) -> std::result::Result<Vault, &'static str> {
+    let bytes = match file {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vault::default()),
+        Err(_) => return Err(tr("无法读取账号库，已暂停写入，请检查文件后重启", "無法讀取帳號庫，已暫停寫入，請檢查檔案後重新啟動", "Can't read the vault. Saving is disabled. Check the file and restart.")),
+    };
+    let text = sys::protect(&bytes, false).and_then(|p| String::from_utf8(p).ok())
+        .ok_or_else(|| tr("验证码数据无法解密：只能在原来的电脑和 Windows 用户下打开", "驗證碼資料無法解密：只能在原本的電腦和 Windows 使用者下開啟", "Can't decrypt the codes: open them on the original PC and Windows user"))?;
+    Ok(Vault::parse(&text))
+}
+
+#[test]
+fn only_missing_vault_starts_empty() {
+    use std::io::ErrorKind;
+    assert!(load_vault(Err(ErrorKind::NotFound.into())).unwrap().entries.is_empty());
+    assert!(load_vault(Err(ErrorKind::PermissionDenied.into())).is_err());
+    assert!(load_vault(Err(std::io::Error::from_raw_os_error(32))).is_err());
+    assert!(load_vault(Ok(vec![1, 2, 3])).is_err());
+}
+
 fn main() {
     // 没有控制台，崩溃信息写到 %TEMP%\authtile-crash.txt
     std::panic::set_hook(Box::new(|info| {
@@ -1025,14 +1055,8 @@ fn main() {
             cfg.lang = Lang::parse(&l);
         }
         config::set_lang(cfg.lang);
-        // 文件不存在 = 还没导入过；存在但解不开 = 换了电脑或用户，锁住不写
-        let (vault, locked) = match std::fs::read(data.join("vault.dat")) {
-            Err(_) => (Vault::default(), false),
-            Ok(b) => match sys::protect(&b, false).and_then(|p| String::from_utf8(p).ok()) {
-                Some(t) => (Vault::parse(&t), false),
-                None => (Vault::default(), true),
-            },
-        };
+        let vault = load_vault(std::fs::read(data.join("vault.dat")));
+        let error = vault.as_ref().err().copied();
 
         let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("D2D 初始化失败");
         let gfx = gfx::Gfx::new(&d2d).expect("D3D 初始化失败");
@@ -1089,9 +1113,9 @@ fn main() {
             sys_dark: true,
             menu: None,
             menu_for: None,
-            vault,
-            locked,
-            note: None,
+            vault: vault.unwrap_or_default(),
+            locked: error.is_some(),
+            note: error.map(|msg| (msg.into(), true, u64::MAX)),
             copied: None,
             editing: None,
             edit: None,
@@ -1114,10 +1138,6 @@ fn main() {
         APP = &mut *a;
         a.load_theme();
         a.tray(NIM_ADD);
-        if a.locked {
-            // 一直显示，不自动消失
-            a.note = Some((tr("验证码数据无法解密：只能在原来的电脑和 Windows 用户下打开", "驗證碼資料無法解密：只能在原本的電腦和 Windows 使用者下開啟", "Can't decrypt the codes: open them on the original PC and Windows user").into(), true, u64::MAX));
-        }
         a.tick();
         if !a.cfg.hidden {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
