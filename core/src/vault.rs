@@ -114,15 +114,13 @@ impl Vault {
         }
     }
 
-    /// 改登录账号；清理后为空就连密码一起清掉、关掉登录按钮。返回是否改了
+    /// 换账号时清除原账号的密码并关闭登录按钮。
     pub fn set_user(&mut self, id: u32, user: &str) -> bool {
         let user = clean(user);
         match self.entries.iter_mut().find(|e| e.id == id) {
             Some(e) if e.user != user => {
-                if user.is_empty() {
-                    e.pass.clear();
-                    e.login = false;
-                }
+                e.pass.clear();
+                e.login = false;
                 e.user = user;
                 true
             }
@@ -236,6 +234,18 @@ mod tests {
         assert_eq!((order(&back, false), order(&back, true)), (vec![5, 1, 2, 3], vec![4]));
         // 旧文件没有隐藏这一列
         assert!(!Vault::parse("1\tx\t\t\tJBSWY3DP\tSHA1\t6\t30\n").entries[0].hidden);
+    }
+
+    #[test]
+    fn changed_user_cannot_submit_previous_password() {
+        let mut v = Vault::default();
+        v.import(vec![acc("Game", "me", 1)]);
+        assert!(v.set_user(1, "first") && v.set_pass(1, "test") && v.set_login(1, true));
+        assert!(!v.set_user(1, " first "));
+        assert!(v.get(1).unwrap().can_login());
+        assert!(v.set_user(1, "second"));
+        let e = v.get(1).unwrap();
+        assert!(e.pass.is_empty() && !e.can_login() && !e.login);
     }
 
     #[test]

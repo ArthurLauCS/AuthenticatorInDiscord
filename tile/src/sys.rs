@@ -70,13 +70,11 @@ pub fn copy_text(hwnd: HWND, s: &str) -> bool {
         if OpenClipboard(Some(hwnd)).is_err() {
             return false;
         }
-        let _ = EmptyClipboard();
-        let w = wide(s);
-        let ok = global(bytemuck(&w)).is_some_and(|h| SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(h.0))).is_ok());
+        // 先写保护标记，失败时不把验证码放入剪贴板。
         let ex = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
-        if let Some(h) = global(&[0]) {
-            let _ = SetClipboardData(ex, Some(HANDLE(h.0)));
-        }
+        let ok = ex != 0 && EmptyClipboard().is_ok()
+            && put_clip(ex, &[0])
+            && put_clip(CF_UNICODETEXT.0 as u32, bytemuck(&wide(s)));
         let _ = CloseClipboard();
         ok
     }
@@ -86,13 +84,19 @@ fn bytemuck(w: &[u16]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) }
 }
 
-fn global(b: &[u8]) -> Option<HGLOBAL> {
+fn put_clip(format: u32, b: &[u8]) -> bool {
     unsafe {
-        let h = GlobalAlloc(GMEM_MOVEABLE, b.len()).ok()?;
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, b.len()) else { return false };
         let p = GlobalLock(h) as *mut u8;
-        std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
-        let _ = GlobalUnlock(h);
-        Some(h)
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
+            let _ = GlobalUnlock(h);
+            if SetClipboardData(format, Some(HANDLE(h.0))).is_ok() {
+                return true;
+            }
+        }
+        let _ = GlobalFree(Some(h));
+        false
     }
 }
 

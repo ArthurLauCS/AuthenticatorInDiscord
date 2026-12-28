@@ -39,13 +39,14 @@ PNG, JPG, WebP and BMP work, and one image may hold several QR codes. Standard `
 - Hidden codes are not deleted: they fold under the **Show N hidden** button at the bottom. Click it to show them, dimmed, below the button; they can still be copied, dragged and unhidden there. The tile starts with them folded.
 - **Right-click elsewhere on the tile, or the tray icon,** for settings: opacity, always on top, start with Windows, language, import, hide the tile, exit.
 - Drag the tile's header to move it. The pin button in the header toggles always on top. Left-click the tray icon to hide or show the tile.
+- Use **Show desktop** or press **Win+D** to reach the tile without pinning it. If you hid it from the tray or menu, it stays hidden.
 
 ## One-click sign-in for Lost Ark (Taiwan)
 
 For the Taiwan server of Lost Ark (the MangoT5 launcher), a row can sign you in and start the game: the tile fills in the launcher's account, password and OTP code, then clicks the start button.
 
 1. Right-click the row whose code protects the game account and choose **Set game login…**. Type the account ID and press Enter, then the password and press Enter.
-2. Right-click the row again and turn on **Login button**. A gamepad button appears between the code and the ring.
+2. Right-click the row again and turn on **Login button**. **Sign in →** appears below the code.
 3. Click the button. If the launcher isn't open, the tile starts it. It fills in the account and password, signs in, enters the code on the OTP page and confirms, waits for the launcher's version check, clicks the start button and brings the launcher to the front.
 
 - Only rows you set up get the button; your other codes stay as they are.
@@ -53,7 +54,8 @@ For the Taiwan server of Lost Ark (the MangoT5 launcher), a row can sign you in 
 - A wrong password or code shows the launcher's own error message on the tile.
 - If the current code has less than 3 seconds left, the tile waits for the next one.
 - If the game needs an update, the tile ticks the launcher's own auto-start box and clicks Update, so the launcher starts the game once the update is done. If the launcher asks for a repair, reports an error or shows maintenance, the tile only tells you and leaves it to you.
-- To change the password, choose **Set game login…** again; pressing Enter in an empty password box keeps the old one. To remove the login, clear the account ID and press Enter.
+- To change the password, choose **Set game login…** again. For the same account, leaving the password blank keeps the current password.
+- Changing the account ID clears the previous password and turns off the login button. Enter the new password and turn the button back on. To remove the login, clear the account ID and press Enter.
 - The tile only works inside the launcher's page; it never touches the game itself.
 
 ## Your data
