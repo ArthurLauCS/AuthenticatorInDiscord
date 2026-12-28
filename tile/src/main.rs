@@ -30,6 +30,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -50,6 +51,7 @@ const WM_APP_SCAN: u32 = WM_APP + 2;
 const WM_APP_RENAME: u32 = WM_APP + 3;
 /// 后台登录启动器结束（lparam 见 launcher）
 const WM_APP_LOGIN: u32 = WM_APP + 4;
+const WM_APP_DESKTOP: u32 = WM_APP + 5;
 const T_TICK: usize = 1;
 const T_COPIED: usize = 2;
 /// 拖动排序时贴着列表边缘自动滚动
@@ -146,6 +148,92 @@ fn now_ms() -> u64 {
 
 fn scale(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
+}
+
+// “显示桌面”可以把桌面窗口提到普通工具窗口前面。只在它盖住磁贴时调整顺序。
+fn above_desktop(tile: HWND, desktop: HWND, hidden: bool) {
+    if hidden {
+        return;
+    }
+    struct Order {
+        tile: HWND,
+        desktop: HWND,
+        covered: bool,
+    }
+    unsafe extern "system" fn check(h: HWND, param: LPARAM) -> BOOL {
+        let order = unsafe { &mut *(param.0 as *mut Order) };
+        order.covered = h == order.desktop;
+        BOOL::from(!order.covered && h != order.tile)
+    }
+    unsafe {
+        if IsIconic(tile).as_bool() || !IsWindowVisible(tile).as_bool() {
+            let _ = ShowWindow(tile, SW_SHOWNOACTIVATE);
+        }
+        // 平时桌面在最底层，不需要每秒枚举所有窗口。
+        if GetWindow(desktop, GW_HWNDNEXT).is_err() {
+            return;
+        }
+        let mut order = Order { tile, desktop, covered: false };
+        let _ = EnumWindows(Some(check), LPARAM(&mut order as *mut _ as isize));
+        if order.covered && IsWindowVisible(desktop).as_bool() {
+            // 只向前移到桌面的上一层，保留其他程序的遮挡顺序，不借用置顶窗口的属性。
+            let after = GetWindow(desktop, GW_HWNDPREV).ok()
+                .filter(|&w| GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0)
+                .unwrap_or(HWND_TOP);
+            let _ = SetWindowPos(tile, Some(after), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        }
+    }
+}
+
+// 桌面成为前台时，系统可能还没把它移到磁贴前面。窗口顺序真正改变后再查一次。
+unsafe extern "system" fn desktop_changed(_: HWINEVENTHOOK, event: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    unsafe {
+        // 忽略其他软件内部的列表、菜单等控件重排。
+        if event == EVENT_OBJECT_REORDER && hwnd != GetDesktopWindow() {
+            return;
+        }
+        if !APP.is_null() {
+            let _ = PostMessageW(Some((*APP).hwnd), WM_APP_DESKTOP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[test]
+fn show_desktop_keeps_tile_clickable_without_pinning() {
+    unsafe {
+        // 用屏幕外的测试窗口模拟普通软件、磁贴和桌面，不切换用户的桌面。
+        let make = || CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, -1000, -1000, 20, 20, None, None, None, None).unwrap();
+        let tile = make();
+        let desktop = make();
+        let other = make();
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        for _ in 0..3 {
+            SetWindowPos(tile, Some(HWND_TOP), 0, 0, 0, 0, flags).unwrap();
+            SetWindowPos(desktop, Some(HWND_TOP), 0, 0, 0, 0, flags).unwrap();
+            SetWindowPos(other, Some(HWND_TOP), 0, 0, 0, 0, flags).unwrap();
+            above_desktop(tile, desktop, false);
+            // 只检查相对顺序，允许其他窗口插入。
+            let mut current = desktop;
+            for expected in [tile, other] {
+                while current != expected {
+                    current = GetWindow(current, GW_HWNDPREV).expect("普通窗口应在磁贴前面，磁贴应在桌面前面");
+                }
+            }
+            assert_eq!(GetWindowLongW(tile, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
+        }
+        let _ = ShowWindow(tile, SW_HIDE);
+        above_desktop(tile, desktop, true);
+        assert!(!IsWindowVisible(tile).as_bool());
+        above_desktop(tile, desktop, false);
+        assert!(IsWindowVisible(tile).as_bool());
+        let _ = ShowWindow(tile, SW_SHOWMINNOACTIVE);
+        assert!(IsIconic(tile).as_bool());
+        above_desktop(tile, desktop, false);
+        assert!(!IsIconic(tile).as_bool());
+        DestroyWindow(other).unwrap();
+        DestroyWindow(desktop).unwrap();
+        DestroyWindow(tile).unwrap();
+    }
 }
 
 fn lparam_pt(lp: LPARAM) -> POINT {
@@ -493,6 +581,32 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.hwnd, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
         }
+        self.sync_desktop();
+    }
+
+    fn sync_desktop(&self) {
+        if self.cfg.topmost || self.cfg.hidden {
+            return;
+        }
+        unsafe {
+            let front = GetForegroundWindow();
+            let shell = GetShellWindow();
+            if shell.is_invalid() {
+                return;
+            }
+            // 点击任务栏时，前台焦点不一定同步切到桌面。新系统可直接检查桌面层级。
+            if front == shell || GetWindow(shell, GW_HWNDNEXT).is_ok() {
+                above_desktop(self.hwnd, shell, self.cfg.hidden);
+                return;
+            }
+            // 旧版资源管理器可能用 WorkerW 承载桌面图标。
+            let mut class = [0u16; 16];
+            let len = GetClassNameW(front, &mut class) as usize;
+            let worker = class[..len].iter().copied().eq("WorkerW".encode_utf16());
+            if worker && FindWindowExW(Some(front), None, w!("SHELLDLL_DefView"), None).is_ok() {
+                above_desktop(self.hwnd, front, self.cfg.hidden);
+            }
+        }
     }
 
     fn set_topmost(&mut self, on: bool) {
@@ -675,6 +789,8 @@ impl App {
             SetTimer(Some(self.hwnd), T_TICK, (1000 - now_ms() % 1000 + 15) as u32, None);
         }
         if !self.cfg.hidden {
+            // 前台通知可能早于桌面调整窗口顺序，复用刷新计时器补查。
+            self.sync_desktop();
             self.invalidate();
         }
     }
@@ -718,6 +834,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         let a = app();
         match msg {
             WM_PAINT => a.paint(),
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => {}
             WM_SIZE => {
                 if let Some(s) = &a.surf {
                     a.gfx.resize(s, (lp.0 & 0xFFFF) as u32, ((lp.0 >> 16) & 0xFFFF) as u32);
@@ -852,6 +969,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     a.on_scan(s);
                 }
             }
+            WM_APP_DESKTOP => a.sync_desktop(),
             WM_SETTINGCHANGE => a.load_theme(),
             // 分辨率或显示器变了，跑到屏幕外就拉回来
             WM_DISPLAYCHANGE => {
@@ -1005,10 +1123,16 @@ fn main() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
+        let listen = |event| SetWinEventHook(event, event, None, Some(desktop_changed), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let foreground = listen(EVENT_SYSTEM_FOREGROUND);
+        let reorder = listen(EVENT_OBJECT_REORDER);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        let _ = UnhookWinEvent(reorder);
+        let _ = UnhookWinEvent(foreground);
+        APP = std::ptr::null_mut();
     }
 }
