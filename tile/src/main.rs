@@ -121,10 +121,10 @@ pub struct App {
     pub expanded: bool,
     pub drag: Option<view::Drag>,
     tracking: bool,
-    /// 按下左键：屏幕坐标、窗口位置、是否已经在拖（拖窗口或拖排序）
-    press: Option<(POINT, RECT, bool)>,
+    /// 按下左键时的屏幕坐标、窗口位置、是否已经在拖、按下的按钮或条目
+    press: Option<(POINT, RECT, bool, Option<Hit>)>,
     /// 后台正在登录启动器，没结束前不再开一次
-    logging_in: bool,
+    logging_in: Option<String>,
     tray_icon: HICON,
     taskbar_created: u32,
     rx: Receiver<Scan>,
@@ -335,6 +335,7 @@ impl App {
 
     pub fn note(&self) -> Option<(&str, bool)> {
         self.note.as_ref().filter(|n| unsafe { GetTickCount64() } < n.2).map(|n| (n.0.as_str(), n.1))
+            .or_else(|| self.logging_in.as_deref().map(|msg| (msg, false)))
     }
 
     fn set_note(&mut self, msg: String, err: bool) {
@@ -473,8 +474,8 @@ impl App {
     }
 
     /// 松开左键：拖排序的放下、拖窗口的记下位置、没拖过的算点击。鼠标被别的窗口抢走（弹窗、Alt+Tab）时 at 为 None，当作在原处松开
-    fn release(&mut self, press: Option<(POINT, RECT, bool)>, at: Option<POINT>) {
-        let Some((_, _, moved)) = press else { return };
+    fn release(&mut self, press: Option<(POINT, RECT, bool, Option<Hit>)>, at: Option<POINT>) {
+        let Some((_, _, moved, down)) = press else { return };
         if let Some(id) = self.drag.as_ref().map(|d| d.id) {
             let slot = view::layout(self).slot;
             self.drag = None;
@@ -487,7 +488,7 @@ impl App {
             self.invalidate();
         } else if moved {
             self.save_pos();
-        } else if let Some(h) = at.and_then(|p| self.hit_at(p)) {
+        } else if let Some(h) = at.and_then(|p| self.hit_at(p)).filter(|h| Some(*h) == down) {
             self.click(h);
         }
     }
@@ -508,13 +509,14 @@ impl App {
 
     fn login(&mut self, id: u32) {
         let Some(e) = self.vault.get(id).filter(|e| e.can_login()) else { return };
-        if self.logging_in {
+        if self.logging_in.is_some() {
             return self.set_note(tr("正在登录，请稍候", "正在登入，請稍候", "Signing in, please wait").into(), false);
         }
         let msg = tr("正在登录 {0}…", "正在登入 {0}…", "Signing in {0}…").replace("{0}", &e.label);
         launcher::start(self.hwnd, e.user.clone(), e.pass.clone(), e.otp.clone());
-        self.logging_in = true;
-        self.set_note(msg, false);
+        self.logging_in = Some(msg);
+        self.note = None;
+        self.invalidate();
     }
 
     fn import_dialog(&mut self) {
@@ -775,7 +777,7 @@ impl App {
 
     fn finish_rename(&mut self, commit: bool) {
         let (Some(e), Some((id, f))) = (self.edit.take(), self.editing.take()) else { return };
-        let mut buf = [0u16; 260];
+        let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(e) } as usize + 1];
         let n = unsafe { GetWindowTextW(e, &mut buf) } as usize;
         unsafe {
             let _ = DestroyWindow(e);
@@ -881,7 +883,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // 菜单开着时也不激活：否则菜单先因失活关掉，这次点击会落到磁贴的按钮上
             WM_MOUSEACTIVATE if a.cfg.topmost || a.menu.is_some() => return LRESULT(MA_NOACTIVATE as isize),
             WM_MOUSEMOVE => {
-                if let Some((p0, r0, moved)) = a.press {
+                if let Some((p0, r0, moved, _)) = a.press {
                     let p = screen_pt(hwnd, lp);
                     let (dx, dy) = (p.x - p0.x, p.y - p0.y);
                     if !moved && (dx.abs() > GetSystemMetrics(SM_CXDRAG) || dy.abs() > GetSystemMetrics(SM_CYDRAG)) {
@@ -918,9 +920,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             // 磁贴点击不抢焦点，菜单收不到失活消息：菜单开着时，点磁贴只关菜单，不触发磁贴上的操作（和系统菜单一样）
             WM_LBUTTONDOWN if a.menu.is_some() => menu::close(a),
             WM_LBUTTONDOWN => {
+                // 置顶时点击磁贴不激活，编辑框可能收不到失焦消息。
+                a.finish_rename(true);
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
-                a.press = Some((screen_pt(hwnd, lp), r, false));
+                a.press = Some((screen_pt(hwnd, lp), r, false, a.hit_at(lparam_pt(lp))));
                 SetCapture(hwnd);
             }
             // 先取走按下状态再放开鼠标：ReleaseCapture 发来的 WM_CAPTURECHANGED 就不会再处理一遍
@@ -968,7 +972,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }),
             WM_APP_LOGIN => {
                 let r = *Box::from_raw(lp.0 as *mut std::result::Result<String, String>);
-                a.logging_in = false;
+                a.logging_in = None;
                 match r {
                     Ok(m) => a.set_note(m, false),
                     Err(m) => a.set_note(m, true),
@@ -1128,7 +1132,7 @@ fn main() {
             drag: None,
             tracking: false,
             press: None,
-            logging_in: false,
+            logging_in: None,
             // 资源里的应用图标（编号 1），还没打包图标时用系统默认图标
             tray_icon: LoadIconW(Some(hinst.into()), PCWSTR(1 as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
